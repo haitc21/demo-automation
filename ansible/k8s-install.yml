@@ -1,0 +1,529 @@
+---
+# ============================================================================
+# KUBERNETES INSTALLATION PLAYBOOK
+# ============================================================================
+# Variables are declared centrally in group_vars/all.yml
+# ============================================================================
+
+- name: Install Kubernetes on all master nodes
+  hosts: master
+  become: yes
+  tasks:
+    - name: Update and upgrade system packages
+      apt:
+        update_cache: yes
+        upgrade: yes
+        cache_valid_time: 3600
+
+    - name: Install required packages
+      apt:
+        name:
+          - curl
+          - gnupg2
+          - software-properties-common
+          - apt-transport-https
+          - ca-certificates
+        state: present
+
+    - name: Disable swap
+      shell: swapoff -a
+      ignore_errors: yes
+
+    - name: Comment out swap in /etc/fstab
+      replace:
+        path: /etc/fstab
+        regexp: '^([^#].*swap\.img.*)$'
+        replace: '#\1'
+        backup: yes
+
+    - name: Create containerd modules config directory
+      file:
+        path: /etc/modules-load.d
+        state: directory
+
+    - name: Configure kernel modules for containerd
+      copy:
+        content: |
+          overlay
+          br_netfilter
+        dest: /etc/modules-load.d/containerd.conf
+        mode: '0644'
+
+    - name: Load overlay module
+      modprobe:
+        name: overlay
+        state: present
+
+    - name: Load br_netfilter module
+      modprobe:
+        name: br_netfilter
+        state: present
+
+    - name: Configure sysctl parameters for Kubernetes
+      copy:
+        content: |
+          net.bridge.bridge-nf-call-ip6tables = 1
+          net.bridge.bridge-nf-call-iptables = 1
+          net.ipv4.ip_forward = 1
+        dest: /etc/sysctl.d/kubernetes.conf
+        mode: '0644'
+
+    - name: Apply sysctl settings
+      command: sysctl --system
+
+    - name: Add Docker GPG key
+      shell: |
+        curl -fsSL https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor -o /etc/apt/trusted.gpg.d/docker.gpg
+      args:
+        creates: /etc/apt/trusted.gpg.d/docker.gpg
+
+    - name: Add Docker repository
+      apt_repository:
+        repo: "deb [arch=amd64] https://download.docker.com/linux/ubuntu {{ ansible_distribution_release }} stable"
+        state: present
+        filename: docker
+
+    - name: Install containerd
+      apt:
+        name: containerd.io
+        state: present
+        update_cache: yes
+
+    - name: Generate containerd default config
+      shell: containerd config default | sudo tee /etc/containerd/config.toml >/dev/null 2>&1
+
+    - name: Enable SystemdCgroup in containerd config
+      shell: sudo sed -i 's/SystemdCgroup = false/SystemdCgroup = true/g' /etc/containerd/config.toml
+
+    - name: Restart and enable containerd
+      systemd:
+        name: containerd
+        state: restarted
+        enabled: yes
+
+    - name: Create Kubernetes keyring directory
+      file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: '0755'
+
+    - name: Add Kubernetes GPG key
+      shell: |
+        curl -fsSL https://pkgs.k8s.io/core:/stable:/{{ k8s_version }}/deb/Release.key | gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+      args:
+        creates: /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+
+    - name: Add Kubernetes repository
+      apt_repository:
+        repo: "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/{{ k8s_version }}/deb/ /"
+        state: present
+        filename: kubernetes
+
+    - name: Update apt cache
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+
+    - name: Install Kubernetes components
+      apt:
+        name:
+          - kubelet
+          - kubeadm
+          - kubectl
+        state: present
+
+    - name: Hold Kubernetes packages to prevent auto-upgrade
+      shell: apt-mark hold kubelet kubeadm kubectl
+
+    - name: Create kubectl alias 'k' in bashrc
+      lineinfile:
+        path: "{{ ansible_env.HOME }}/.bashrc"
+        line: "alias k='kubectl'"
+        create: yes
+        state: present
+
+    - name: Create kubectl alias 'k' in bashrc for root
+      lineinfile:
+        path: /root/.bashrc
+        line: "alias k='kubectl'"
+        create: yes
+        state: present
+      when: ansible_user != 'root'
+
+    - name: Source bashrc to apply alias immediately
+      shell: source ~/.bashrc || true
+      args:
+        executable: /bin/bash
+
+- name: Initialize Kubernetes cluster on first master
+  hosts: first_master
+  become: yes
+  tasks:
+    - name: Check if cluster is already initialized
+      stat:
+        path: /etc/kubernetes/admin.conf
+      register: kubeconfig_exists
+
+    - name: Verify cluster is actually working
+      shell: |
+        export KUBECONFIG=/etc/kubernetes/admin.conf
+        kubectl get nodes 2>/dev/null
+      register: cluster_working
+      changed_when: false
+      failed_when: false
+      when: kubeconfig_exists.stat.exists
+
+    - name: Reset cluster if admin.conf exists but cluster not working
+      shell: |
+        kubeadm reset -f
+      when: kubeconfig_exists.stat.exists and cluster_working.rc != 0
+      ignore_errors: yes
+
+    - name: Remove old kubeconfig if cluster was reset
+      file:
+        path: /etc/kubernetes/admin.conf
+        state: absent
+      when: kubeconfig_exists.stat.exists and cluster_working.rc != 0
+
+    - name: Remove old kubeconfig from home if cluster was reset
+      file:
+        path: "{{ ansible_env.HOME }}/.kube/config"
+        state: absent
+      when: kubeconfig_exists.stat.exists and cluster_working.rc != 0
+
+    - name: Re-check if cluster is initialized after cleanup
+      stat:
+        path: /etc/kubernetes/admin.conf
+      register: kubeconfig_exists_after_cleanup
+      when: kubeconfig_exists.stat.exists and cluster_working.rc != 0
+
+    - name: Initialize Kubernetes cluster
+      shell: |
+        sudo kubeadm init --control-plane-endpoint "{{ control_plane_endpoint_init }}" \
+          --apiserver-advertise-address={{ first_master_ip }} \
+          --apiserver-cert-extra-sans={{ lb_server_ip }} \
+          --upload-certs
+      when: >
+        (not kubeconfig_exists.stat.exists) or
+        (kubeconfig_exists.stat.exists is defined and
+         cluster_working is defined and
+         cluster_working.rc != 0 and
+         kubeconfig_exists_after_cleanup is defined and
+         not kubeconfig_exists_after_cleanup.stat.exists)
+
+    - name: Copy admin config to user home
+      shell: |
+        mkdir -p {{ ansible_env.HOME }}/.kube
+        sudo cp -i /etc/kubernetes/admin.conf {{ ansible_env.HOME }}/.kube/config
+        sudo chown $(id -u):$(id -g) {{ ansible_env.HOME }}/.kube/config
+      when: >
+        (not kubeconfig_exists.stat.exists) or
+        (kubeconfig_exists.stat.exists is defined and
+         cluster_working is defined and
+         cluster_working.rc != 0 and
+         kubeconfig_exists_after_cleanup is defined and
+         not kubeconfig_exists_after_cleanup.stat.exists)
+
+    - name: Update kubeconfig to use load balancer endpoint
+      shell: |
+        export KUBECONFIG={{ ansible_env.HOME }}/.kube/config
+        kubectl config set-cluster kubernetes --server=https://{{ control_plane_endpoint }}
+      environment:
+        KUBECONFIG: "{{ ansible_env.HOME }}/.kube/config"
+      vars:
+        control_plane_endpoint: "{{ hostvars['localhost']['control_plane_endpoint'] }}"
+      when: >
+        (not kubeconfig_exists.stat.exists) or
+        (kubeconfig_exists.stat.exists is defined and
+         cluster_working is defined and
+         cluster_working.rc != 0 and
+         kubeconfig_exists_after_cleanup is defined and
+         not kubeconfig_exists_after_cleanup.stat.exists)
+
+    - name: Update kubelet.conf to use load balancer endpoint on first master
+      shell: |
+        kubectl --kubeconfig=/etc/kubernetes/kubelet.conf config set-cluster default-cluster --server=https://{{ control_plane_endpoint }}
+      vars:
+        control_plane_endpoint: "{{ hostvars['localhost']['control_plane_endpoint'] }}"
+      when: >
+        (not kubeconfig_exists.stat.exists) or
+        (kubeconfig_exists.stat.exists is defined and
+         cluster_working is defined and
+         cluster_working.rc != 0 and
+         kubeconfig_exists_after_cleanup is defined and
+         not kubeconfig_exists_after_cleanup.stat.exists)
+
+    - name: Restart kubelet on first master to apply new config
+      systemd:
+        name: kubelet
+        state: restarted
+      when: >
+        (not kubeconfig_exists.stat.exists) or
+        (kubeconfig_exists.stat.exists is defined and
+         cluster_working is defined and
+         cluster_working.rc != 0 and
+         kubeconfig_exists_after_cleanup is defined and
+         not kubeconfig_exists_after_cleanup.stat.exists)
+
+    - name: Wait for API server to be ready before applying Calico
+      shell: |
+        export KUBECONFIG={{ ansible_env.HOME }}/.kube/config
+        kubectl get nodes
+      environment:
+        KUBECONFIG: "{{ ansible_env.HOME }}/.kube/config"
+      register: api_ready
+      until: api_ready.rc == 0
+      retries: 30
+      delay: 5
+      when: >
+        (not kubeconfig_exists.stat.exists) or
+        (kubeconfig_exists.stat.exists is defined and
+         cluster_working is defined and
+         cluster_working.rc != 0 and
+         kubeconfig_exists_after_cleanup is defined and
+         not kubeconfig_exists_after_cleanup.stat.exists)
+
+    - name: Apply Calico CNI
+      shell: |
+        export KUBECONFIG={{ ansible_env.HOME }}/.kube/config
+        kubectl apply -f https://raw.githubusercontent.com/projectcalico/calico/{{ calico_version }}/manifests/calico.yaml
+      environment:
+        KUBECONFIG: "{{ ansible_env.HOME }}/.kube/config"
+      when: >
+        (not kubeconfig_exists.stat.exists) or
+        (kubeconfig_exists.stat.exists is defined and
+         cluster_working is defined and
+         cluster_working.rc != 0 and
+         kubeconfig_exists_after_cleanup is defined and
+         not kubeconfig_exists_after_cleanup.stat.exists)
+      register: calico_apply
+      retries: 5
+      until: calico_apply.rc == 0
+      delay: 10
+
+    - name: Wait for node to be ready
+      shell: |
+        export KUBECONFIG={{ ansible_env.HOME }}/.kube/config
+        kubectl get nodes --no-headers | awk '{print $2}' | grep -q "NotReady" && exit 1 || exit 0
+      environment:
+        KUBECONFIG: "{{ ansible_env.HOME }}/.kube/config"
+      register: node_ready
+      until: node_ready.rc == 0
+      retries: 30
+      delay: 10
+      when: >
+        (not kubeconfig_exists.stat.exists) or
+        (kubeconfig_exists.stat.exists is defined and
+         cluster_working is defined and
+         cluster_working.rc != 0 and
+         kubeconfig_exists_after_cleanup is defined and
+         not kubeconfig_exists_after_cleanup.stat.exists)
+
+    - name: Create join token
+      shell: |
+        export KUBECONFIG={{ ansible_env.HOME }}/.kube/config
+        kubeadm token create
+      environment:
+        KUBECONFIG: "{{ ansible_env.HOME }}/.kube/config"
+      register: token_create
+      when: >
+        (not kubeconfig_exists.stat.exists) or
+        (kubeconfig_exists.stat.exists is defined and
+         cluster_working is defined and
+         cluster_working.rc != 0 and
+         kubeconfig_exists_after_cleanup is defined and
+         not kubeconfig_exists_after_cleanup.stat.exists)
+      changed_when: token_create.rc == 0
+
+    - name: Get discovery token CA cert hash
+      shell: |
+        openssl x509 -pubkey -in /etc/kubernetes/pki/ca.crt | openssl rsa -pubin -outform der 2>/dev/null | openssl dgst -sha256 -hex | sed 's/^.* //'
+      register: ca_cert_hash
+      when: >
+        (not kubeconfig_exists.stat.exists) or
+        (kubeconfig_exists.stat.exists is defined and
+         cluster_working is defined and
+         cluster_working.rc != 0 and
+         kubeconfig_exists_after_cleanup is defined and
+         not kubeconfig_exists_after_cleanup.stat.exists)
+
+    - name: Get certificate key
+      shell: |
+        export KUBECONFIG={{ ansible_env.HOME }}/.kube/config
+        kubeadm init phase upload-certs --upload-certs 2>&1 | grep -oE '[0-9a-f]{64}' | tail -1
+      environment:
+        KUBECONFIG: "{{ ansible_env.HOME }}/.kube/config"
+      register: cert_key_output
+      when: >
+        (not kubeconfig_exists.stat.exists) or
+        (kubeconfig_exists.stat.exists is defined and
+         cluster_working is defined and
+         cluster_working.rc != 0 and
+         kubeconfig_exists_after_cleanup is defined and
+         not kubeconfig_exists_after_cleanup.stat.exists)
+      changed_when: false
+
+    - name: Create control-plane join command and save to variable
+      set_fact:
+        master_join_command: "sudo kubeadm join {{ control_plane_endpoint_init }} --token {{ token_create.stdout.strip() }} --discovery-token-ca-cert-hash sha256:{{ ca_cert_hash.stdout.strip() }} --control-plane --certificate-key {{ cert_key_output.stdout.strip() }}"
+      when: >
+        ((not kubeconfig_exists.stat.exists) or
+         (kubeconfig_exists.stat.exists is defined and
+          cluster_working is defined and
+          cluster_working.rc != 0 and
+          kubeconfig_exists_after_cleanup is defined and
+          not kubeconfig_exists_after_cleanup.stat.exists)) and
+        token_create.stdout is defined and
+        ca_cert_hash.stdout is defined and
+        cert_key_output.stdout is defined
+
+- name: Join other master nodes to cluster
+  hosts: other_masters
+  become: yes
+  tasks:
+    - name: Check if node is already joined
+      stat:
+        path: /etc/kubernetes/admin.conf
+      register: kubeconfig_exists
+
+    - name: Get join command from first master
+      set_fact:
+        join_cmd: "{{ hostvars[groups['first_master'][0]]['master_join_command'] }}"
+      when: not kubeconfig_exists.stat.exists
+
+    - name: Join node to cluster as control plane
+      shell: "{{ join_cmd }}"
+      args:
+        creates: /etc/kubernetes/admin.conf
+      when: not kubeconfig_exists.stat.exists and join_cmd is defined
+      register: kubeadm_join
+
+    - name: Copy admin config to user home
+      shell: |
+        mkdir -p {{ ansible_env.HOME }}/.kube
+        sudo cp -i /etc/kubernetes/admin.conf {{ ansible_env.HOME }}/.kube/config
+        sudo chown $(id -u):$(id -g) {{ ansible_env.HOME }}/.kube/config
+      when: not kubeconfig_exists.stat.exists
+
+    - name: Update kubeconfig to use load balancer endpoint
+      shell: |
+        export KUBECONFIG={{ ansible_env.HOME }}/.kube/config
+        kubectl config set-cluster kubernetes --server=https://{{ control_plane_endpoint }}
+      environment:
+        KUBECONFIG: "{{ ansible_env.HOME }}/.kube/config"
+      when: not kubeconfig_exists.stat.exists
+
+    - name: Update kubelet kubeconfig to use load balancer endpoint
+      shell: |
+        if [ -f /var/lib/kubelet/kubeconfig ]; then
+          kubectl --kubeconfig=/var/lib/kubelet/kubeconfig config set-cluster default-cluster --server=https://{{ control_plane_endpoint }}
+        fi
+        if [ -f /etc/kubernetes/kubelet.conf ]; then
+          kubectl --kubeconfig=/etc/kubernetes/kubelet.conf config set-cluster default-cluster --server=https://{{ control_plane_endpoint }}
+        fi
+      vars:
+        control_plane_endpoint: "{{ hostvars['localhost']['control_plane_endpoint'] }}"
+      when: not kubeconfig_exists.stat.exists
+
+    - name: Restart kubelet to apply new config
+      systemd:
+        name: kubelet
+        state: restarted
+      when: not kubeconfig_exists.stat.exists
+
+- name: Update kubelet config on all nodes to use load balancer (always run)
+  hosts: master
+  become: yes
+  vars:
+    control_plane_endpoint: "{{ hostvars['localhost']['control_plane_endpoint'] }}"
+  tasks:
+    - name: Check if kubelet.conf exists
+      stat:
+        path: /etc/kubernetes/kubelet.conf
+      register: kubelet_conf_exists
+      changed_when: false
+
+    - name: Update kubelet.conf to use load balancer endpoint
+      shell: |
+        kubectl --kubeconfig=/etc/kubernetes/kubelet.conf config set-cluster default-cluster --server=https://{{ control_plane_endpoint }}
+      when: kubelet_conf_exists.stat.exists
+      register: kubelet_update_result
+      changed_when: true
+
+    - name: Check if kubelet kubeconfig exists
+      stat:
+        path: /var/lib/kubelet/kubeconfig
+      register: kubelet_kubeconfig_exists
+      changed_when: false
+      when: kubelet_conf_exists.stat.exists
+
+    - name: Update kubelet kubeconfig to use load balancer endpoint
+      shell: |
+        kubectl --kubeconfig=/var/lib/kubelet/kubeconfig config set-cluster default-cluster --server=https://{{ control_plane_endpoint }}
+      when: 
+        - kubelet_kubeconfig_exists.stat.exists is defined
+        - kubelet_kubeconfig_exists.stat.exists
+      register: kubelet_kubeconfig_update_result
+      changed_when: true
+
+    - name: Restart kubelet to apply new config
+      systemd:
+        name: kubelet
+        state: restarted
+      when: kubelet_conf_exists.stat.exists
+
+- name: Configure cluster (remove taints, verify nodes)
+  hosts: first_master
+  become: yes
+  
+  tasks:
+    - name: Wait for all nodes to be ready
+      shell: |
+        export KUBECONFIG={{ ansible_env.HOME }}/.kube/config
+        kubectl get nodes --no-headers | awk '{print $2}' | grep -q "NotReady" && exit 1 || exit 0
+      environment:
+        KUBECONFIG: "{{ ansible_env.HOME }}/.kube/config"
+      register: all_nodes_ready
+      until: all_nodes_ready.rc == 0
+      retries: 30
+      delay: 30
+
+    - name: Remove taint from k8s-master-1
+      shell: |
+        export KUBECONFIG={{ ansible_env.HOME }}/.kube/config
+        kubectl taint nodes k8s-master-1 node-role.kubernetes.io/control-plane:NoSchedule- 2>/dev/null || true
+      environment:
+        KUBECONFIG: "{{ ansible_env.HOME }}/.kube/config"
+      register: taint_result_1
+      ignore_errors: yes
+
+    - name: Remove taint from k8s-master-2
+      shell: |
+        export KUBECONFIG={{ ansible_env.HOME }}/.kube/config
+        kubectl taint nodes k8s-master-2 node-role.kubernetes.io/control-plane:NoSchedule- 2>/dev/null || true
+      environment:
+        KUBECONFIG: "{{ ansible_env.HOME }}/.kube/config"
+      register: taint_result_2
+      ignore_errors: yes
+
+    - name: Remove taint from k8s-master-3
+      shell: |
+        export KUBECONFIG={{ ansible_env.HOME }}/.kube/config
+        kubectl taint nodes k8s-master-3 node-role.kubernetes.io/control-plane:NoSchedule- 2>/dev/null || true
+      environment:
+        KUBECONFIG: "{{ ansible_env.HOME }}/.kube/config"
+      register: taint_result_3
+      ignore_errors: yes
+
+    - name: Display cluster status
+      shell: |
+        export KUBECONFIG={{ ansible_env.HOME }}/.kube/config
+        kubectl get nodes
+      environment:
+        KUBECONFIG: "{{ ansible_env.HOME }}/.kube/config"
+      register: cluster_status
+
+    - name: Show cluster status
+      debug:
+        var: cluster_status.stdout_lines
+

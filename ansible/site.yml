@@ -1,0 +1,10 @@
+---
+- name: Install Load Balancer Server
+  import_playbook: lb-server.yml
+
+- name: Install Kubernetes Cluster
+  import_playbook: k8s-install.yml
+
+- name: Install Ingress NGINX Controller
+  import_playbook: ingress-nginx.yml
+

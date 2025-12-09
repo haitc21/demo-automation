@@ -1,0 +1,16 @@
+# TCP load balancing for Kubernetes API Server (port 6443)
+# Using stream module for TCP passthrough
+upstream k8s_api_backend {
+{% for ip in master_ips %}
+    server {{ ip }}:6443;
+{% endfor %}
+}
+
+server {
+    listen 6443;
+    proxy_pass k8s_api_backend;
+    proxy_timeout 1s;
+    proxy_responses 1;
+    error_log /var/log/nginx/k8s-api-error.log;
+}
+

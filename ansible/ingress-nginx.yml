@@ -1,0 +1,161 @@
+---
+# ============================================================================
+# INGRESS NGINX CONTROLLER INSTALLATION PLAYBOOK
+# ============================================================================
+# Install Ingress NGINX Controller after Kubernetes cluster is ready
+# ============================================================================
+
+- name: Install Helm on first master
+  hosts: first_master
+  become: yes
+  tasks:
+    - name: Check if helm is already installed
+      stat:
+        path: /usr/bin/helm
+      register: helm_exists
+
+    - name: Download Helm
+      get_url:
+        url: "https://get.helm.sh/helm-{{ helm_version }}-linux-amd64.tar.gz"
+        dest: /tmp/helm-{{ helm_version }}-linux-amd64.tar.gz
+      when: not helm_exists.stat.exists
+
+    - name: Extract Helm
+      unarchive:
+        src: /tmp/helm-{{ helm_version }}-linux-amd64.tar.gz
+        dest: /tmp
+        remote_src: yes
+      when: not helm_exists.stat.exists
+
+    - name: Install Helm binary
+      copy:
+        src: /tmp/linux-amd64/helm
+        dest: /usr/bin/helm
+        mode: '0755'
+        remote_src: yes
+      when: not helm_exists.stat.exists
+
+    - name: Verify Helm installation
+      command: helm version
+      register: helm_version_output
+      changed_when: false
+
+    - name: Display Helm version
+      debug:
+        var: helm_version_output.stdout_lines
+
+- name: Install Ingress NGINX Controller
+  hosts: first_master
+  become: yes
+  tasks:
+    - name: Check if ingress-nginx namespace exists
+      shell: |
+        export KUBECONFIG={{ ansible_env.HOME }}/.kube/config
+        kubectl get namespace ingress-nginx 2>/dev/null
+      environment:
+        KUBECONFIG: "{{ ansible_env.HOME }}/.kube/config"
+      register: ns_check
+      changed_when: false
+      failed_when: false
+
+    - name: Add ingress-nginx Helm repository
+      shell: |
+        helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx
+      register: repo_add
+      changed_when: "'ingress-nginx' in repo_add.stdout"
+
+    - name: Update Helm repositories
+      shell: |
+        helm repo update
+      register: repo_update
+
+    - name: Search ingress-nginx chart
+      shell: |
+        helm search repo ingress-nginx/ingress-nginx
+      register: chart_search
+      changed_when: false
+
+    - name: Pull ingress-nginx Helm chart
+      shell: |
+        helm pull ingress-nginx/ingress-nginx
+      args:
+        chdir: /tmp
+      register: chart_pull
+      changed_when: "'ingress-nginx' in chart_pull.stdout"
+
+    - name: Find downloaded Helm chart file
+      shell: |
+        ls -t /tmp/ingress-nginx-*.tgz | head -1
+      register: chart_file
+      changed_when: false
+
+    - name: Extract Helm chart
+      unarchive:
+        src: "{{ chart_file.stdout }}"
+        dest: /tmp
+        remote_src: yes
+        creates: /tmp/ingress-nginx
+      register: chart_extract
+
+    - name: Update values.yaml for NodePort configuration
+      replace:
+        path: /tmp/ingress-nginx/values.yaml
+        regexp: 'type: LoadBalancer'
+        replace: 'type: NodePort'
+        backup: yes
+
+    - name: Set NodePort HTTP to 30080
+      replace:
+        path: /tmp/ingress-nginx/values.yaml
+        regexp: 'http: ""'
+        replace: 'http: "30080"'
+        backup: yes
+
+    - name: Set NodePort HTTPS to 30443
+      replace:
+        path: /tmp/ingress-nginx/values.yaml
+        regexp: 'https: ""'
+        replace: 'https: "30443"'
+        backup: yes
+
+    - name: Create ingress-nginx namespace
+      shell: |
+        export KUBECONFIG={{ ansible_env.HOME }}/.kube/config
+        kubectl create namespace architecture
+      environment:
+        KUBECONFIG: "{{ ansible_env.HOME }}/.kube/config"
+      when: ns_check.rc != 0
+      ignore_errors: yes
+
+    - name: Install ingress-nginx using Helm
+      shell: |
+        helm -n architecture install ingress-nginx -f /tmp/ingress-nginx/values.yaml /tmp/ingress-nginx
+      environment:
+        KUBECONFIG: "{{ ansible_env.HOME }}/.kube/config"
+      register: helm_install
+      changed_when: "'ingress-nginx' in helm_install.stdout"
+
+    - name: Wait for ingress-nginx pods to be ready
+      shell: |
+        export KUBECONFIG={{ ansible_env.HOME }}/.kube/config
+        kubectl get pods -n architecture --no-headers | awk '{print $3}' | grep -q "NotReady" && exit 1 || exit 0
+      environment:
+        KUBECONFIG: "{{ ansible_env.HOME }}/.kube/config"
+      register: pods_ready
+      until: pods_ready.rc == 0
+      retries: 30
+      delay: 10
+
+    - name: Display ingress-nginx resources
+      shell: |
+        export KUBECONFIG={{ ansible_env.HOME }}/.kube/config
+        kubectl get all -n architecture
+      environment:
+        KUBECONFIG: "{{ ansible_env.HOME }}/.kube/config"
+      register: ingress_status
+      changed_when: false
+
+    - name: Show ingress-nginx status
+      debug:
+        var: ingress_status.stdout_lines
+

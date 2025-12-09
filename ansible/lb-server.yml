@@ -1,0 +1,98 @@
+---
+# ============================================================================
+# LOAD BALANCER SERVER INSTALLATION PLAYBOOK
+# ============================================================================
+# Variables are declared centrally in group_vars/all.yml
+# ============================================================================
+
+- name: Install and configure Nginx Load Balancer
+  hosts: lb_server
+  become: yes
+  tasks:
+    - name: Wait for unattended-upgrades to finish
+      shell: |
+        while fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/cache/apt/archives/lock >/dev/null 2>&1; do
+          echo "Waiting for dpkg lock to be released..."
+          sleep 5
+        done
+        exit 0
+      register: wait_lock
+      until: wait_lock.rc == 0
+      retries: 60
+      delay: 5
+      ignore_errors: yes
+
+    - name: Update package list
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+
+    - name: Install nginx
+      apt:
+        name: nginx
+        state: present
+
+    - name: Change default nginx port from 80 to 999
+      replace:
+        path: /etc/nginx/sites-available/default
+        regexp: 'listen 80'
+        replace: 'listen 999'
+        backup: yes
+
+    - name: Change default nginx IPv6 port from 80 to 999
+      replace:
+        path: /etc/nginx/sites-available/default
+        regexp: 'listen \\[::\\]:80'
+        replace: 'listen [::]:999'
+        backup: yes
+
+    - name: Create nginx config directory
+      file:
+        path: /etc/nginx/conf.d
+        state: directory
+
+    - name: Create nginx stream config directory
+      file:
+        path: /etc/nginx/stream.d
+        state: directory
+
+    - name: Configure nginx as load balancer for Kubernetes API Server
+      template:
+        src: templates/k8s-api-lb.conf.j2
+        dest: /etc/nginx/stream.d/k8s-api-lb.conf
+        mode: '0644'
+
+    - name: Check if stream block exists in nginx.conf
+      shell: grep -q "^stream {" /etc/nginx/nginx.conf || echo "not_found"
+      register: stream_block_check
+      changed_when: false
+      failed_when: false
+
+    - name: Add stream block to nginx.conf if not exists
+      blockinfile:
+        path: /etc/nginx/nginx.conf
+        marker: "# {mark} ANSIBLE MANAGED BLOCK - stream"
+        block: |
+          stream {
+              include /etc/nginx/stream.d/*.conf;
+          }
+      when: "'not_found' in stream_block_check.stdout"
+
+    - name: Configure nginx as load balancer for ingress-nginx
+      template:
+        src: templates/ingress-lb.conf.j2
+        dest: /etc/nginx/conf.d/ingress-lb.conf
+        mode: '0644'
+
+    - name: Test nginx configuration
+      command: nginx -t
+      register: nginx_test
+      changed_when: false
+
+    - name: Restart nginx
+      systemd:
+        name: nginx
+        state: restarted
+        enabled: yes
+      when: nginx_test.rc == 0
+

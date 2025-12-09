@@ -1,0 +1,28 @@
+---
+# ============================================================================
+# GLOBAL VARIABLES - Centralized declaration of all shared variables
+# ============================================================================
+# Only need to edit values here, all playbooks will automatically use them
+# ============================================================================
+
+# Kubernetes Configuration
+k8s_version: "v1.30"
+calico_version: "v3.25.0"
+
+# Network Configuration
+lb_server_ip: "192.168.159.100"
+first_master_ip: "192.168.159.101"
+master_ips:
+  - "192.168.159.101"
+  - "192.168.159.102"
+  - "192.168.159.103"
+
+# Control Plane Endpoint for kubeadm init (use first master IP initially)
+# After cluster is ready, kubeconfig will be updated to use load balancer
+control_plane_endpoint_init: "192.168.159.101:6443"
+# Control Plane Endpoint for load balancer (used after cluster is ready)
+control_plane_endpoint: "192.168.159.100:6443"
+
+# Helm Configuration
+helm_version: "v3.16.2"
+
