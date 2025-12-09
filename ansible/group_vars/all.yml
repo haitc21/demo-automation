@@ -26,3 +26,20 @@ control_plane_endpoint: "192.168.159.100:6443"
 # Helm Configuration
 helm_version: "v3.16.2"
 
+# Storage Configuration (GlusterFS + NFS)
+
+storage_ips:
+  - "192.168.159.104"
+  - "192.168.159.105"
+  - "192.168.159.106"
+storage_virtual_ip: "192.168.159.107"
+storage_network_interface: "ens33"
+storage_volume_name: "vol_shared_storage"
+storage_data_dir: "/data/glusterfs"
+storage_nfs_shared_dir: "/data/nfs-shared"
+storage_disk_device: "/dev/sdb"
+keepalived_auth_pass: "ZNQDHQL3ZoFp58"
+keepalived_virtual_router_id: 51
+# NFS export access: Use subnet (e.g., "192.168.159.0/24") or "*" for all IPs (not recommended for production)
+storage_nfs_export_access: "192.168.159.0/24"
+

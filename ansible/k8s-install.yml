@@ -23,6 +23,7 @@
           - software-properties-common
           - apt-transport-https
           - ca-certificates
+          - nfs-common
         state: present
 
     - name: Disable swap

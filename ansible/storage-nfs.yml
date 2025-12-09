@@ -1,0 +1,346 @@
+---
+# ============================================================================
+# STORAGE SERVER INSTALLATION PLAYBOOK (GlusterFS + NFS)
+# ============================================================================
+# Variables are declared centrally in group_vars/all.yml
+# ============================================================================
+
+- name: Setup GlusterFS + NFS Storage Servers
+  hosts: storage
+  become: yes
+  tasks:
+    - name: Wait for unattended-upgrades to finish
+      shell: |
+        while fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/cache/apt/archives/lock >/dev/null 2>&1; do
+          echo "Waiting for dpkg lock to be released..."
+          sleep 5
+        done
+        exit 0
+      register: wait_lock
+      until: wait_lock.rc == 0
+      retries: 60
+      delay: 5
+      ignore_errors: yes
+
+    - name: Update package list
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+
+    - name: Check if /data is already mounted
+      shell: mountpoint -q /data && echo "mounted" || echo "not_mounted"
+      register: data_mount_check
+      changed_when: false
+      failed_when: false
+
+    - name: Check if disk device exists
+      stat:
+        path: "{{ storage_disk_device }}"
+      register: disk_device_check
+      when: "'not_mounted' in data_mount_check.stdout"
+
+    - name: Format disk if not mounted
+      filesystem:
+        fstype: ext4
+        dev: "{{ storage_disk_device }}"
+        opts: "-m 0"
+      when: 
+        - "'not_mounted' in data_mount_check.stdout"
+        - disk_device_check.stat.exists
+
+    - name: Create /data directory if not exists
+      file:
+        path: /data
+        state: directory
+        mode: '0755'
+      when: "'not_mounted' in data_mount_check.stdout"
+
+    - name: Add /data to fstab if not already present
+      lineinfile:
+        path: /etc/fstab
+        line: "{{ storage_disk_device }} /data ext4 defaults 0 0"
+        regexp: "^{{ storage_disk_device }}"
+        state: present
+      when: "'not_mounted' in data_mount_check.stdout"
+
+    - name: Mount /data
+      mount:
+        path: /data
+        src: "{{ storage_disk_device }}"
+        fstype: ext4
+        state: mounted
+      when: "'not_mounted' in data_mount_check.stdout"
+
+    - name: Verify /data mount
+      shell: df -h /data
+      register: data_mount_verify
+      changed_when: false
+
+    - name: Display /data mount status
+      debug:
+        msg: "{{ data_mount_verify.stdout_lines }}"
+
+    - name: Install GlusterFS server
+      apt:
+        name: glusterfs-server
+        state: present
+
+    - name: Start and enable glusterd service
+      systemd:
+        name: glusterd
+        state: started
+        enabled: yes
+
+    - name: Create storage data directory
+      file:
+        path: "{{ storage_data_dir }}"
+        state: directory
+        mode: '0755'
+
+    - name: Set ownership for storage data directory
+      file:
+        path: "{{ storage_data_dir }}"
+        owner: nobody
+        group: nogroup
+
+- name: Configure GlusterFS peer and volume (on first storage server)
+  hosts: first_storage
+  become: yes
+  tasks:
+    - name: Wait for glusterd to be ready
+      wait_for:
+        port: 24007
+        host: "{{ ansible_default_ipv4.address }}"
+        delay: 10
+        timeout: 60
+
+    - name: Probe storage-master-2
+      shell: gluster peer probe storage-master-2
+      register: probe_2
+      changed_when: "'already in peer list' not in probe_2.stdout"
+      failed_when: 
+        - probe_2.rc != 0
+        - "'already in peer list' not in probe_2.stdout"
+
+    - name: Probe storage-master-3
+      shell: gluster peer probe storage-master-3
+      register: probe_3
+      changed_when: "'already in peer list' not in probe_3.stdout"
+      failed_when: 
+        - probe_3.rc != 0
+        - "'already in peer list' not in probe_3.stdout"
+
+    - name: Check peer status
+      shell: gluster peer status
+      register: peer_status
+      changed_when: false
+
+    - name: Display peer status
+      debug:
+        msg: "{{ peer_status.stdout_lines }}"
+
+    - name: Check if volume already exists
+      shell: gluster volume list | grep -q "{{ storage_volume_name }}" && echo "exists" || echo "not_exists"
+      register: volume_check
+      changed_when: false
+      failed_when: false
+
+    - name: Create GlusterFS volume
+      shell: |
+        gluster volume create {{ storage_volume_name }} replica 3 transport tcp \
+          storage-master-1:{{ storage_data_dir }} \
+          storage-master-2:{{ storage_data_dir }} \
+          storage-master-3:{{ storage_data_dir }}
+      when: "'not_exists' in volume_check.stdout"
+      register: volume_create
+      changed_when: volume_create.rc == 0
+
+    - name: Start GlusterFS volume
+      shell: gluster volume start {{ storage_volume_name }}
+      when: "'not_exists' in volume_check.stdout"
+      register: volume_start
+      changed_when: volume_start.rc == 0
+      failed_when: 
+        - volume_start.rc != 0
+        - "'already started' not in volume_start.stdout"
+
+    - name: Enable NFS on GlusterFS volume
+      shell: echo "yes" | gluster volume set {{ storage_volume_name }} nfs.disable off
+      register: nfs_enable
+      changed_when: "'already set' not in nfs_enable.stdout"
+
+    - name: Check volume status
+      shell: gluster volume status {{ storage_volume_name }}
+      register: volume_status
+      changed_when: false
+
+    - name: Display volume status
+      debug:
+        msg: "{{ volume_status.stdout_lines }}"
+
+- name: Install NFS and Keepalived on all storage servers
+  hosts: storage
+  become: yes
+  tasks:
+    - name: Install NFS kernel server
+      apt:
+        name: nfs-kernel-server
+        state: present
+
+    - name: Install keepalived
+      apt:
+        name: keepalived
+        state: present
+
+    - name: Create keepalived config directory
+      file:
+        path: /etc/keepalived
+        state: directory
+        mode: '0755'
+
+    - name: Configure keepalived for storage-master-1 (MASTER)
+      copy:
+        content: |
+          vrrp_instance VI_1 {
+              state MASTER
+              interface {{ storage_network_interface }}
+              virtual_router_id {{ keepalived_virtual_router_id }}
+              priority 100
+              advert_int 1
+              authentication {
+                  auth_type PASS
+                  auth_pass {{ keepalived_auth_pass }}
+              }
+              virtual_ipaddress {
+                  {{ storage_virtual_ip }}/24
+              }
+          }
+        dest: /etc/keepalived/keepalived.conf
+        mode: '0644'
+      when: inventory_hostname == "storage-master-1"
+
+    - name: Configure keepalived for storage-master-2 (BACKUP)
+      copy:
+        content: |
+          vrrp_instance VI_1 {
+              state BACKUP
+              interface {{ storage_network_interface }}
+              virtual_router_id {{ keepalived_virtual_router_id }}
+              priority 90
+              advert_int 1
+              authentication {
+                  auth_type PASS
+                  auth_pass {{ keepalived_auth_pass }}
+              }
+              virtual_ipaddress {
+                  {{ storage_virtual_ip }}/24
+              }
+          }
+        dest: /etc/keepalived/keepalived.conf
+        mode: '0644'
+      when: inventory_hostname == "storage-master-2"
+
+    - name: Configure keepalived for storage-master-3 (BACKUP)
+      copy:
+        content: |
+          vrrp_instance VI_1 {
+              state BACKUP
+              interface {{ storage_network_interface }}
+              virtual_router_id {{ keepalived_virtual_router_id }}
+              priority 80
+              advert_int 1
+              authentication {
+                  auth_type PASS
+                  auth_pass {{ keepalived_auth_pass }}
+              }
+              virtual_ipaddress {
+                  {{ storage_virtual_ip }}/24
+              }
+          }
+        dest: /etc/keepalived/keepalived.conf
+        mode: '0644'
+      when: inventory_hostname == "storage-master-3"
+
+    - name: Start and enable keepalived
+      systemd:
+        name: keepalived
+        state: started
+        enabled: yes
+
+    - name: Wait a moment for keepalived to initialize
+      pause:
+        seconds: 5
+
+    - name: Create NFS shared directory
+      file:
+        path: "{{ storage_nfs_shared_dir }}"
+        state: directory
+        mode: '0755'
+
+    - name: Set ownership for NFS shared directory
+      file:
+        path: "{{ storage_nfs_shared_dir }}"
+        owner: nobody
+        group: nogroup
+
+    - name: Check if glusterfs mount already exists in fstab
+      shell: grep -q "{{ storage_virtual_ip }}:{{ storage_volume_name }}" /etc/fstab && echo "exists" || echo "not_exists"
+      register: glusterfs_fstab_check
+      changed_when: false
+      failed_when: false
+
+    - name: Add glusterfs mount to fstab
+      lineinfile:
+        path: /etc/fstab
+        line: "{{ storage_virtual_ip }}:{{ storage_volume_name }} {{ storage_nfs_shared_dir }} glusterfs defaults,_netdev 0 0"
+        regexp: "^{{ storage_virtual_ip }}:{{ storage_volume_name }}"
+        state: present
+      when: "'not_exists' in glusterfs_fstab_check.stdout"
+
+    - name: Check if glusterfs is already mounted
+      shell: mountpoint -q {{ storage_nfs_shared_dir }} && echo "mounted" || echo "not_mounted"
+      register: glusterfs_mount_check
+      changed_when: false
+      failed_when: false
+
+    - name: Mount glusterfs volume
+      mount:
+        path: "{{ storage_nfs_shared_dir }}"
+        src: "{{ storage_virtual_ip }}:{{ storage_volume_name }}"
+        fstype: glusterfs
+        opts: "_netdev"
+        state: mounted
+      when: "'not_mounted' in glusterfs_mount_check.stdout"
+
+    - name: Check if /etc/exports already contains NFS shared directory
+      shell: grep -q "{{ storage_nfs_shared_dir }}" /etc/exports && echo "exists" || echo "not_exists"
+      register: exports_check
+      changed_when: false
+      failed_when: false
+
+    - name: Add NFS export configuration
+      lineinfile:
+        path: /etc/exports
+        line: "{{ storage_nfs_shared_dir }}/ {{ storage_nfs_export_access }}(rw,sync,no_subtree_check,fsid=0)"
+        regexp: "^{{ storage_nfs_shared_dir }}/"
+        state: present
+      when: "'not_exists' in exports_check.stdout"
+
+    - name: Reload NFS exports
+      command: exportfs -ra
+
+    - name: Restart NFS kernel server
+      systemd:
+        name: nfs-kernel-server
+        state: restarted
+        enabled: yes
+
+    - name: Verify NFS exports
+      command: exportfs -v
+      register: nfs_exports
+      changed_when: false
+
+    - name: Display NFS exports
+      debug:
+        msg: "{{ nfs_exports.stdout_lines }}"
+
